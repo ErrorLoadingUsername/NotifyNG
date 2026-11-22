@@ -1,15 +1,18 @@
-// NotifyNG - keeps every HUD notification (the messages in the corner of the screen)
-// and shows them on a page in the SKSE Menu Framework; optionally also writes them to a file.
+// NotifyNG - keeps every HUD notification (the messages in the corner of the screen) and every
+// subtitle (what NPCs and followers say) and shows them on pages in the SKSE Menu Framework;
+// optionally also writes them to a file.
 
 #include "PCH.h"
 #include "notify.h"
 
 namespace
 {
-	std::mutex              g_mutex;    // entries
-	std::deque<nn::Entry>   g_entries;
-	std::uint64_t           g_total  = 0;
-	std::uint64_t           g_nextId = 1;
+	std::mutex              g_mutex;    // both lists
+	std::deque<nn::Entry>   g_entries;  // notifications
+	std::deque<nn::Entry>   g_subs;     // subtitles
+	std::uint64_t           g_total     = 0;
+	std::uint64_t           g_subsTotal = 0;
+	std::uint64_t           g_nextId    = 1;
 
 	std::filesystem::path   g_dir;
 	std::filesystem::path   g_iniPath;
@@ -99,6 +102,98 @@ namespace
 		}
 	}
 
+	// who says a subtitle: the speaker of the matching line in the SubtitleManager, else its current speaker
+	std::string Speaker(const char* a_text)
+	{
+		auto manager = RE::SubtitleManager::GetSingleton();
+		if (!manager) {
+			return {};
+		}
+		RE::ObjectRefHandle handle;
+		{
+			RE::BSSpinLockGuard guard(manager->lock);
+			for (auto& info : manager->subtitles) {
+				if (info.subtitle.c_str() && std::strcmp(info.subtitle.c_str(), a_text) == 0) {
+					handle = info.speaker;
+					break;
+				}
+			}
+			if (!handle) {
+				handle = manager->currentSpeaker;
+			}
+		}
+		if (auto ref = handle.get()) {
+			if (const char* name = ref->GetDisplayFullName(); name && *name) {
+				return name;
+			}
+		}
+		return {};
+	}
+
+	// subtitle text without markup: other mods put the speaker in front as
+	// "<font color='#713024'>Cubbi</font>: ..." - tags removed, "Speaker: " removed when it is the speaker
+	std::string CleanSubtitle(std::string_view a_text, const std::string& a_speaker)
+	{
+		std::string out;
+		out.reserve(a_text.size());
+		bool tag = false;
+		for (const char c : a_text) {
+			if (c == '<') {
+				tag = true;
+			} else if (c == '>' && tag) {
+				tag = false;
+			} else if (!tag) {
+				out += c;
+			}
+		}
+		if (!a_speaker.empty() && out.starts_with(a_speaker + ":")) {
+			out.erase(0, a_speaker.size() + 1);
+		}
+		const auto first = out.find_first_not_of(" \t");
+		return first == std::string::npos ? std::string{} : out.substr(first);
+	}
+
+	// called on the game thread from the HUD menu hook
+	void RecordSubtitle(const char* a_text)
+	{
+		if (!nn::g_subtitles || !a_text || !*a_text) {
+			return;
+		}
+		nn::Entry e;
+		e.real    = RealTime();
+		e.game    = GameTime();
+		e.place   = Place();
+		e.speaker = Speaker(a_text);
+		e.text    = CleanSubtitle(a_text, e.speaker);
+		e.at      = std::chrono::steady_clock::now();
+		if (e.text.empty()) {
+			return;
+		}
+
+		std::scoped_lock l(g_mutex);
+		// the same line again within a few seconds (the HUD shows a line that is still being said once more): keep it once
+		for (auto it = g_subs.rbegin(); it != g_subs.rend() && e.at - it->at < 10s; ++it) {
+			if (it->text == e.text && it->speaker == e.speaker) {
+				return;
+			}
+		}
+		++g_subsTotal;
+		if (nn::g_writeLog) {
+			std::scoped_lock f(g_fileMutex);
+			if (g_file.is_open()) {
+				g_file << '[' << e.real << "] [" << e.game << "] [" << e.place << "] "
+					   << (e.speaker.empty() ? "?"s : e.speaker) << ": " << e.text << '\n';
+				g_file.flush();
+			}
+		}
+		e.id = g_nextId++;
+		g_subs.push_back(std::move(e));
+		const auto max = static_cast<std::size_t>(std::clamp(nn::g_maxEntries.load(), 100, 5000));
+		while (g_subs.size() > max) {
+			g_subs.pop_front();
+		}
+	}
+
 	// HUDMenu::ProcessMessage (IMenu vfunc 0x04): every notification reaches the HUD as a
 	// HUDData message of type kNotification - from Papyrus (Debug.Notification), the game
 	// itself ("You cannot save right now.") and SKSE plugins alike.
@@ -107,11 +202,22 @@ namespace
 		static RE::UI_MESSAGE_RESULTS ProcessMessage(RE::HUDMenu* a_this, RE::UIMessage& a_message)
 		{
 			if (a_message.data) {
-				if (auto data = skyrim_cast<RE::HUDData*>(a_message.data); data && data->type == RE::HUD_MESSAGE_TYPE::kNotification) {
-					Record(data->text.c_str());
+				if (auto data = skyrim_cast<RE::HUDData*>(a_message.data)) {
+					if (data->type == RE::HUD_MESSAGE_TYPE::kNotification) {
+						Record(data->text.c_str());
+					} else if (data->type == ShowSubtitle()) {
+						RecordSubtitle(data->text.c_str());
+					}
 				}
 			}
 			return _original(a_this, a_message);
+		}
+
+		// SE/AE: 5. VR has three extra message types before it, so 8 there (not tested on VR)
+		static RE::HUD_MESSAGE_TYPE ShowSubtitle()
+		{
+			static const auto type = static_cast<RE::HUD_MESSAGE_TYPE>(REL::Module::IsVR() ? 8 : 5);
+			return type;
 		}
 
 		static void Install()
@@ -143,6 +249,8 @@ namespace
 				nn::g_writeLog = value != 0;
 			} else if (key == "maxEntries") {
 				nn::g_maxEntries = std::clamp(value, 100, 5000);
+			} else if (key == "subtitles") {
+				nn::g_subtitles = value != 0;
 			}
 		}
 	}
@@ -163,22 +271,23 @@ namespace
 
 namespace nn
 {
-	std::vector<Entry> GetEntries()
+	std::vector<Entry> GetEntries(List a_list)
 	{
 		std::scoped_lock l(g_mutex);
-		return { g_entries.begin(), g_entries.end() };
+		const auto& list = a_list == List::kSubtitles ? g_subs : g_entries;
+		return { list.begin(), list.end() };
 	}
 
-	std::uint64_t TotalCount()
+	std::uint64_t TotalCount(List a_list)
 	{
 		std::scoped_lock l(g_mutex);
-		return g_total;
+		return a_list == List::kSubtitles ? g_subsTotal : g_total;
 	}
 
-	void Clear()
+	void Clear(List a_list)
 	{
 		std::scoped_lock l(g_mutex);
-		g_entries.clear();
+		(a_list == List::kSubtitles ? g_subs : g_entries).clear();
 	}
 
 	void SetLogFile(bool a_on)
@@ -208,10 +317,12 @@ namespace nn
 			 << "english=" << int(g_english.load()) << "\n"
 			 << "; newest notification at the top of the list\n"
 			 << "newestFirst=" << int(g_newestFirst.load()) << "\n"
-			 << "; also write every notification to NotifyNG-Notifications.log (next to this file)\n"
+			 << "; also write every notification and subtitle to NotifyNG-Notifications.log (next to this file)\n"
 			 << "writeLogFile=" << int(g_writeLog.load()) << "\n"
-			 << "; how many notifications the menu page keeps (100-5000)\n"
-			 << "maxEntries=" << g_maxEntries.load() << "\n";
+			 << "; how many entries each list on the menu page keeps (100-5000)\n"
+			 << "maxEntries=" << g_maxEntries.load() << "\n"
+			 << "; also keep the subtitles - what NPCs and followers say (needs subtitles switched on in the game's settings)\n"
+			 << "subtitles=" << int(g_subtitles.load()) << "\n";
 	}
 }
 
@@ -221,7 +332,7 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 	g_dir     = LogDir();
 	g_iniPath = g_dir / "NotifyNG.ini";
 	SetupLog();
-	SKSE::log::info("NotifyNG 1.0.0 - {}", REL::Module::get().version().string("."));
+	SKSE::log::info("NotifyNG {} - {}", SKSE::PluginDeclaration::GetSingleton()->GetVersion().string("."), REL::Module::get().version().string("."));
 	LoadSettings();
 	nn::SaveSettings();  // create / rewrite with all keys and comments (keeps the loaded values)
 	if (nn::g_writeLog) {
